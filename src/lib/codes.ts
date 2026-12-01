@@ -92,6 +92,10 @@ function pick(s: string, from = 0): string | null {
     if (isYearish(s, m.index ?? 0, token)) continue
 
     if (hasDigit) return token
+    // A brand sits after a connector: "Your login code for HEVN" is not a code, "your code is
+    // KQZX" is. Only letters-only candidates are affected — a real code almost always has a digit.
+    const prev = s.slice(Math.max(0, (m.index ?? 0) - 14), m.index ?? 0).match(/([A-Za-z]{2,10})[^A-Za-z0-9]*$/)
+    if (prev && /^(for|to|from|of|in|on|at|via|with|by|than|and)$/i.test(prev[1])) continue
     // A word in capitals is only a code when it sits right next to the keyword ("your code is
     // KQZX"). Far away it is a company suffix: "Mystery Discount Code is Inside … Bright Global
     // FZCO, Building A1, Dubai" is not a code.
