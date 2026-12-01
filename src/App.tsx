@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react'
 import { Analytics } from '@vercel/analytics/react'
 import { cn } from '@/lib/utils'
-import { Copy, Check, Inbox, History, Plus, Shuffle, PencilLine, BookOpen, X } from 'lucide-react'
+import { Copy, Check, Inbox, History, Plus, Shuffle, PencilLine, BookOpen, X, KeyRound } from 'lucide-react'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { AnimatedThemeToggler } from '@/components/ui/animated-theme-toggler'
@@ -35,6 +35,7 @@ import { useRoute, navigate, isEmailPath } from '@/hooks/useRoute'
 import { appBase, resolveAppBase, siteUrl } from '@/lib/host'
 import { generateUsername } from '@/lib/names'
 import { ALL_PROVIDERS, DOMAINS, DEFAULT_DOMAIN, getProvider } from '@/providers/registry'
+import { connectOwn, readOwn, forgetOwn } from '@/providers/hotmail.provider'
 import { extractCode, subjectCode } from '@/lib/codes'
 import { extractActionLink } from '@/lib/links'
 import { arrivalOf } from '@/lib/ago'
@@ -136,6 +137,69 @@ function CustomInboxModal({ onConfirm, onClose }: { onConfirm: (email: string) =
   )
 }
 
+/**
+ * "Your own inbox": paste `email|password|refresh_token|client_id` and read that real mailbox.
+ * The line is kept in this browser only (localStorage) and sent as headers per request — the
+ * server stores nothing about a visitor's account.
+ */
+function OwnInboxModal({ onConfirm, onClose }: { onConfirm: (email: string) => void; onClose: () => void }) {
+  const [line,  setLine]  = useState('')
+  const [busy,  setBusy]  = useState(false)
+  const [error, setError] = useState('')
+  const saved = readOwn()
+  const ref = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => { ref.current?.focus() }, [])
+
+  const submit = async () => {
+    if (!line.trim() || busy) return
+    setBusy(true); setError('')
+    try { onConfirm(await connectOwn(line)) }
+    catch (e) { setError(e instanceof Error ? e.message : 'Could not open that account') }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="absolute inset-0 bg-background/60 backdrop-blur-sm" />
+      <div className="relative z-10 w-full max-w-md rounded-2xl border border-border bg-background p-6 shadow-xl" onClick={e => e.stopPropagation()}>
+        <div className="mb-4 flex items-start justify-between">
+          <div>
+            <h2 className="text-sm font-semibold">Your own inbox</h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">Read a HotMail / Outlook mailbox with its token</p>
+          </div>
+          <button aria-label="Close" onClick={onClose} className="rounded-md p-1 hover:bg-muted transition-colors">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <textarea
+          ref={ref} value={line} onChange={e => setLine(e.target.value)} rows={3} spellCheck={false}
+          onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit() }}
+          placeholder="email|password|refresh_token|client_id"
+          className="w-full resize-none rounded-lg border border-input bg-muted/30 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-ring/60"
+        />
+        <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+          Paste the line exactly as you got it. Kept in this browser only — nothing is saved on our servers.
+        </p>
+        {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+
+        <div className="mt-4 flex gap-2">
+          <Button className="flex-1" onClick={submit} disabled={!line.trim() || busy}>
+            {busy ? 'Checking…' : 'Open inbox'}
+          </Button>
+          {saved && (
+            <Button variant="outline" onClick={() => { forgetOwn(); onClose() }}>Forget saved</Button>
+          )}
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+        </div>
+        {saved && (
+          <p className="mt-2 truncate text-[11px] text-muted-foreground">Saved in this browser: {saved.email}</p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
   const route = useRoute()
   // kilomail.tech/<email> opens that inbox, so a link can be shared and reopened.
@@ -161,6 +225,7 @@ export default function App() {
   const [copied,     setCopied]     = useState(false)
   const [newMenuOpen,  setNewMenuOpen]  = useState(false)
   const [customModal,  setCustomModal]  = useState(false)
+  const [ownModal,     setOwnModal]     = useState(false)
   const [bodyCodes,    setBodyCodes]    = useState<Record<string, string>>({})
   const [bodyLinks,    setBodyLinks]    = useState<Record<string, string>>({})
   const [menuTab,      setMenuTab]      = useState<'own' | 'hotmail' | 'third'>('own')
@@ -704,6 +769,13 @@ export default function App() {
                 <PencilLine className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 <span className="text-sm">Custom address…</span>
               </button>
+              <button
+                className="flex w-full items-center gap-2.5 px-3 py-2.5 pb-3 border-t border-border hover:bg-muted transition-colors"
+                onClick={e => { e.stopPropagation(); setNewMenuOpen(false); setOwnModal(true) }}
+              >
+                <KeyRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <span className="text-sm">Your own inbox…</span>
+              </button>
             </div>
           )}
 
@@ -785,6 +857,13 @@ export default function App() {
           <CustomInboxModal
             onConfirm={(addr) => { resetInbox(addr); setCustomModal(false) }}
             onClose={() => setCustomModal(false)}
+          />
+        )}
+
+        {ownModal && (
+          <OwnInboxModal
+            onConfirm={(addr) => { resetInbox(addr); setOwnModal(false) }}
+            onClose={() => setOwnModal(false)}
           />
         )}
       </div>

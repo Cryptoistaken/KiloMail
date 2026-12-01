@@ -25,7 +25,7 @@ const CORS = {
   "Cache-Control": "no-store",
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-HM-Token, X-HM-Client",
 }
 
 const json = (body: unknown, status = 200) =>
@@ -67,23 +67,30 @@ function htmlToText(html: string): string {
 
 const KEY = (email: string) => `hm:acct:${email}`
 
-async function credentials(email: string): Promise<{ refresh: string; client: string } | null> {
+interface Cred { refresh: string; client: string }
+
+/**
+ * A visitor reading their own mailbox sends the refresh token and client id as headers on every
+ * request (`X-HM-Token`, `X-HM-Client`). Nothing about them is written anywhere: no Redis, no
+ * logs, no cache — the token only lives in the request and in the visitor's own browser.
+ */
+function visitorCred(req: Request): Cred | null {
+  const refresh = req.headers.get("x-hm-token")?.trim()
+  const client  = req.headers.get("x-hm-client")?.trim()
+  return refresh && client ? { refresh, client } : null
+}
+
+async function credentials(email: string): Promise<Cred | null> {
   const raw = await redis.get<string>(KEY(email))
   if (!raw) return null
   const [refresh, client] = String(raw).split("|")
   return refresh && client ? { refresh, client } : null
 }
 
-async function accessToken(email: string): Promise<string | null> {
-  const hit = cache.get(email)
-  if (hit && hit.exp > Date.now() + 60_000) return hit.token
-
-  const cred = await credentials(email)
-  if (!cred) return null
-
-  // Ask for the scope we need; a few tokens were granted a narrower set and answer AADSTS70000,
-  // so fall back to "whatever this token already has".
-  const exchange = async (scope?: string) => {
+/** Refresh-token → access-token. Asks for the scope we need, then falls back to whatever the
+ *  token already has (some batches answer AADSTS70000 for an explicit scope). */
+async function exchange(cred: Cred) {
+  const call = async (scope?: string) => {
     const body: Record<string, string> = {
       client_id: cred.client,
       grant_type: "refresh_token",
@@ -98,9 +105,25 @@ async function accessToken(email: string): Promise<string | null> {
     return { ok: r.ok, status: r.status, json: (await r.json().catch(() => ({}))) as any }
   }
 
-  let res = await exchange(SCOPE)
-  if (!res.ok || !res.json.access_token) res = await exchange()
+  let res = await call(SCOPE)
+  if (!res.ok || !res.json.access_token) res = await call()
+  return res
+}
 
+async function accessToken(email: string, provided: Cred | null): Promise<string | null> {
+  // Visitor credentials are never cached or rotated on our side.
+  if (provided) {
+    const ex = await exchange(provided)
+    return ex.ok && ex.json.access_token ? ex.json.access_token : null
+  }
+
+  const hit = cache.get(email)
+  if (hit && hit.exp > Date.now() + 60_000) return hit.token
+
+  const cred = await credentials(email)
+  if (!cred) return null
+
+  const res = await exchange(cred)
   const j = res.json
   if (!res.ok || !j.access_token) {
     cache.delete(email)
@@ -115,8 +138,8 @@ async function accessToken(email: string): Promise<string | null> {
   return j.access_token
 }
 
-async function ms(email: string, path: string, method = "GET") {
-  const token = await accessToken(email)
+async function ms(email: string, provided: Cred | null, path: string, method = "GET") {
+  const token = await accessToken(email, provided)
   if (!token) return { ok: false, status: 401, data: null as any }
   const r = await fetch(API + path, { method, headers: { Authorization: `Bearer ${token}` } })
   const data = r.ok && r.status !== 204 ? await r.json().catch(() => null) : null
@@ -130,6 +153,21 @@ export default async function handler(req: Request): Promise<Response> {
   const url    = new URL(req.url)
   const action = url.searchParams.get("action") ?? ""
   const email  = (url.searchParams.get("email") ?? "").toLowerCase().trim()
+  const own    = visitorCred(req)
+
+  // ── who is this token for? (visitor flow: paste a line, we say which inbox it opens) ──
+  if (action === "whoami") {
+    if (!own) return json({ error: "Missing X-HM-Token / X-HM-Client" }, 400)
+    const ex = await exchange(own)
+    if (!ex.ok || !ex.json.access_token) return json({ error: "Microsoft rejected that token" }, 401)
+    const r = await fetch(`${API}?$select=EmailAddress`, {
+      headers: { Authorization: `Bearer ${ex.json.access_token}` },
+    })
+    const j: any = await r.json().catch(() => ({}))
+    const addr = String(j?.EmailAddress ?? "").toLowerCase()
+    if (!r.ok || !addr) return json({ error: "Token works but exposes no mailbox" }, 401)
+    return json({ email: addr })
+  }
 
   // ── hand out a random imported account ─────────────────────────────────
   if (action === "account") {
@@ -154,7 +192,7 @@ export default async function handler(req: Request): Promise<Response> {
   if (!email) return json({ error: "Missing email" }, 400)
 
   if (action === "inbox") {
-    const r = await ms(email,
+    const r = await ms(email, own,
       "/mailFolders/inbox/messages?$top=50" +
       "&$select=Id,Subject,From,ReceivedDateTime,IsRead,HasAttachments" +
       "&$orderby=ReceivedDateTime desc",
@@ -176,7 +214,7 @@ export default async function handler(req: Request): Promise<Response> {
   if (action === "read") {
     const id = url.searchParams.get("id") ?? ""
     if (!id) return json({ error: "Missing id" }, 400)
-    const r = await ms(email, `/messages/${encodeURIComponent(id)}?$select=Id,Subject,From,ReceivedDateTime,Body`)
+    const r = await ms(email, own, `/messages/${encodeURIComponent(id)}?$select=Id,Subject,From,ReceivedDateTime,Body`)
     if (!r.ok) return json({ error: "Upstream " + r.status }, r.status)
     const m  = r.data
     const raw = String(m.Body?.Content ?? "")
@@ -199,7 +237,7 @@ export default async function handler(req: Request): Promise<Response> {
   if (action === "delete") {
     const id = url.searchParams.get("id") ?? ""
     if (!id) return json({ error: "Missing id" }, 400)
-    const r = await ms(email, `/messages/${encodeURIComponent(id)}`, "DELETE")
+    const r = await ms(email, own, `/messages/${encodeURIComponent(id)}`, "DELETE")
     return json({ ok: r.ok }, r.ok ? 200 : 502)
   }
 
@@ -207,3 +245,4 @@ export default async function handler(req: Request): Promise<Response> {
 }
 
 export const config = { runtime: "edge" }
+
