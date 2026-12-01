@@ -21,6 +21,7 @@ interface Ctx {
 
 const PROVIDERS: Record<string, () => Promise<{ default: Handler }>> = {
   guerrillamail: () => import("../../api/providers/guerrillamail"),
+  hotmail:       () => import("../../api/providers/hotmail"),
   maildrop:      () => import("../../api/providers/maildrop"),
   mailtm:        () => import("../../api/providers/mailtm"),
   tempmailio:    () => import("../../api/providers/tempmailio"),

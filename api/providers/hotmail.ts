@@ -1,0 +1,185 @@
+import { Redis } from "@upstash/redis"
+
+/**
+ * HotMail / Outlook — real Microsoft mailboxes, read through the legacy Outlook REST v2 API.
+ *
+ * Microsoft Graph rejects tokens minted for the `outlook.office.com` scope, and personal
+ * (consumers) accounts only expose mail scopes on that legacy endpoint, which still works.
+ *
+ * Credentials are bulk-imported into Redis (one key per address) — they never reach the browser:
+ *   hm:acct:<email>   string  "<refresh_token>|<client_id>"
+ *   hm:emails         set     every imported address
+ *
+ * Refresh tokens rotate: Microsoft returns a new one on most exchanges and kills the old one, so
+ * the rotated value is written straight back to Redis.
+ */
+
+const TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+const API       = "https://outlook.office.com/api/v2.0/me"
+
+const CORS = {
+  "Content-Type": "application/json",
+  "Cache-Control": "no-store",
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+}
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: CORS })
+
+const redis = new Redis({
+  url: process.env.UPSTASH_REDIS_REST_URL!,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN!,
+})
+
+// Access tokens live ~1h. Cached per address so a 5 s poll costs one exchange, not one per tick.
+const cache = new Map<string, { token: string; exp: number }>()
+
+function relativeTime(iso: string, now: number): string {
+  const diff = Math.floor((now - new Date(iso).getTime()) / 1000)
+  if (diff < 60)    return `${diff}s ago`
+  if (diff < 3600)  return `${Math.floor(diff / 60)}m ago`
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
+  return `${Math.floor(diff / 86400)}d ago`
+}
+
+// Outlook stores one part only: HTML bodies get a tag-stripped twin so code detection and the
+// "text" toggle still work.
+function htmlToText(html: string): string {
+  return html
+    .replace(/<(style|script|head)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
+const KEY = (email: string) => `hm:acct:${email}`
+
+async function credentials(email: string): Promise<{ refresh: string; client: string } | null> {
+  const raw = await redis.get<string>(KEY(email))
+  if (!raw) return null
+  const [refresh, client] = String(raw).split("|")
+  return refresh && client ? { refresh, client } : null
+}
+
+async function accessToken(email: string): Promise<string | null> {
+  const hit = cache.get(email)
+  if (hit && hit.exp > Date.now() + 60_000) return hit.token
+
+  const cred = await credentials(email)
+  if (!cred) return null
+
+  // No `scope` on purpose: asking for any scope the token was not granted returns AADSTS70000.
+  const r = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: cred.client,
+      grant_type: "refresh_token",
+      refresh_token: cred.refresh,
+    }),
+  })
+  const j: any = await r.json().catch(() => ({}))
+  if (!r.ok || !j.access_token) {
+    cache.delete(email)
+    console.error("hotmail token", email, r.status, j.error)
+    return null
+  }
+  // Rotated token — the old one is dead from here on.
+  if (j.refresh_token && j.refresh_token !== cred.refresh) {
+    await redis.set(KEY(email), `${j.refresh_token}|${cred.client}`)
+  }
+  cache.set(email, { token: j.access_token, exp: Date.now() + (Number(j.expires_in) || 3600) * 1000 })
+  return j.access_token
+}
+
+async function ms(email: string, path: string, method = "GET") {
+  const token = await accessToken(email)
+  if (!token) return { ok: false, status: 401, data: null as any }
+  const r = await fetch(API + path, { method, headers: { Authorization: `Bearer ${token}` } })
+  const data = r.ok && r.status !== 204 ? await r.json().catch(() => null) : null
+  if (!r.ok) console.error("hotmail api", method, r.status, JSON.stringify(data).slice(0, 200))
+  return { ok: r.ok, status: r.status, data }
+}
+
+export default async function handler(req: Request): Promise<Response> {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS })
+
+  const url    = new URL(req.url)
+  const action = url.searchParams.get("action") ?? ""
+  const email  = (url.searchParams.get("email") ?? "").toLowerCase().trim()
+
+  // ── hand out a random imported account ─────────────────────────────────
+  if (action === "account") {
+    const domain = (url.searchParams.get("domain") ?? "").toLowerCase().trim()
+    const all    = (await redis.smembers<string[]>("hm:emails")) ?? []
+    const pool   = domain ? all.filter(e => e.endsWith("@" + domain)) : all
+    if (!pool.length) return json({ error: "No HotMail accounts imported" }, 404)
+    return json({ email: pool[Math.floor(Math.random() * pool.length)], total: pool.length })
+  }
+
+  if (!email) return json({ error: "Missing email" }, 400)
+
+  if (action === "inbox") {
+    const r = await ms(email,
+      "/mailFolders/inbox/messages?$top=50" +
+      "&$select=Id,Subject,From,ReceivedDateTime,IsRead,HasAttachments" +
+      "&$orderby=ReceivedDateTime desc",
+    )
+    if (!r.ok) return json([], 200)
+    const now = Date.now()
+    return json((r.data?.value ?? []).map((m: any) => ({
+      id:         String(m.Id),
+      from:       m.From?.EmailAddress
+        ? `${m.From.EmailAddress.Name || ""} <${m.From.EmailAddress.Address}>`.trim()
+        : "unknown",
+      subject:    m.Subject || "(no subject)",
+      receivedAt: m.ReceivedDateTime ?? new Date().toISOString(),
+      read:       Boolean(m.IsRead),
+      timeAgo:    relativeTime(m.ReceivedDateTime ?? new Date().toISOString(), now),
+    })))
+  }
+
+  if (action === "read") {
+    const id = url.searchParams.get("id") ?? ""
+    if (!id) return json({ error: "Missing id" }, 400)
+    const r = await ms(email, `/messages/${encodeURIComponent(id)}?$select=Id,Subject,From,ReceivedDateTime,Body`)
+    if (!r.ok) return json({ error: "Upstream " + r.status }, r.status)
+    const m  = r.data
+    const raw = String(m.Body?.Content ?? "")
+    const isHtml = m.Body?.ContentType === "HTML"
+    const receivedAt = m.ReceivedDateTime ?? new Date().toISOString()
+    return json({
+      id:         String(m.Id),
+      from:       m.From?.EmailAddress
+        ? `${m.From.EmailAddress.Name || ""} <${m.From.EmailAddress.Address}>`.trim()
+        : "unknown",
+      subject:    m.Subject || "(no subject)",
+      receivedAt,
+      read:       true,
+      timeAgo:    relativeTime(receivedAt, Date.now()),
+      text:       isHtml ? htmlToText(raw) : raw,
+      html:       isHtml ? raw : "",
+    })
+  }
+
+  if (action === "delete") {
+    const id = url.searchParams.get("id") ?? ""
+    if (!id) return json({ error: "Missing id" }, 400)
+    const r = await ms(email, `/messages/${encodeURIComponent(id)}`, "DELETE")
+    return json({ ok: r.ok }, r.ok ? 200 : 502)
+  }
+
+  return json({ error: "Unknown action" }, 400)
+}
+
+export const config = { runtime: "edge" }

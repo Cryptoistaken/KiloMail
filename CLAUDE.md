@@ -45,6 +45,7 @@ src/
     maildrop.provider.ts         maildrop.cc — GraphQL upstream
     tempmailplus.provider.ts     mailto.plus | fexbox.org | fexpost.com | fextemp.com | merepost.com
     tempmailio.provider.ts       7 domains, server-assigned addresses (createEmail)
+    hotmail.provider.ts          hotmail.com — real mailboxes, credentials in Redis (hm:*), random pick
     mailtm.provider.ts           maxxspace.com — DISABLED (enabled: false), see note in the file
   app/
     views/
