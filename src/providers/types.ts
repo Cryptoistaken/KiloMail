@@ -13,6 +13,9 @@ export interface ProviderPlugin {
   ): () => void
   fetchMessage(email: string, meta: MessageMeta): Promise<MessageFull | null>
   deleteMessage?(email: string, id: string): Promise<void>
+  /** How many addresses the provider holds per domain — the picker shows this under the row's
+   *  domain. Only needed by providers that own a fixed stock of accounts (HotMail). */
+  domainCounts?(): Promise<Record<string, number>>
   /** true = the user may type the local part. false = the provider assigns it (random or
    *  session-bound), so the UI locks the username field and generates one instead.
    *  Omitted behaves as editable, matching the original providers. */

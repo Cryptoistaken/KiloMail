@@ -28,6 +28,11 @@ export default {
     return String(data.email)
   },
 
+  async domainCounts() {
+    const res = await call("counts")
+    return res.ok ? await res.json() : {}
+  },
+
   async fetchInbox(email) {
     const res = await call("inbox", email)
     if (!res.ok) return []

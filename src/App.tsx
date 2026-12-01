@@ -42,11 +42,20 @@ import { playChime, soundOn, setSoundOn, unlockAudio } from '@/lib/sound'
 import { installPressFeedback } from '@/lib/haptics'
 
 // "Own" = domains we host ourselves (the kilolabs provider: Cloudflare worker -> Redis).
+// HotMail is its own group: real Microsoft mailboxes with credentials in Redis.
 // Every other domain belongs to a third-party inbox that the api/providers proxies talk to.
 const OWN_DOMAINS = ALL_PROVIDERS.filter(p => p.id === 'kilolabs').flatMap(p => p.domains)
-const THIRD_DOMAINS = DOMAINS.filter(d => !OWN_DOMAINS.includes(d))
+const HOTMAIL_DOMAINS = ALL_PROVIDERS.filter(p => p.id === 'hotmail').flatMap(p => p.domains)
+const THIRD_DOMAINS = DOMAINS.filter(d => !OWN_DOMAINS.includes(d) && !HOTMAIL_DOMAINS.includes(d))
 // New visitors land on an own domain — it is the one with 30-day retention, SSE and delete.
 const DEFAULT_OWN_DOMAIN = OWN_DOMAINS[0] ?? DEFAULT_DOMAIN
+
+// Picker groups: ours, our HotMail stock, everything else.
+const MENU_TABS = [
+  ['own',     'Own',       OWN_DOMAINS],
+  ['hotmail', 'HotMail',   HOTMAIL_DOMAINS],
+  ['third',   '3rd party', THIRD_DOMAINS],
+] as const
 
 function randomUsername(domain: string): string {
   try {
@@ -154,7 +163,8 @@ export default function App() {
   const [customModal,  setCustomModal]  = useState(false)
   const [bodyCodes,    setBodyCodes]    = useState<Record<string, string>>({})
   const [bodyLinks,    setBodyLinks]    = useState<Record<string, string>>({})
-  const [menuTab,      setMenuTab]      = useState<'own' | 'third'>('own')
+  const [menuTab,      setMenuTab]      = useState<'own' | 'hotmail' | 'third'>('own')
+  const [hotmailCounts, setHotmailCounts] = useState<Record<string, number> | null>(null)
   const [generating,   setGenerating]   = useState(false)
   const [refreshing,   setRefreshing]   = useState(false)
   const [sound,        setSound]        = useState(soundOn)
@@ -320,6 +330,13 @@ export default function App() {
     document.addEventListener('mousedown', handler, true)
     return () => document.removeEventListener('mousedown', handler, true)
   }, [newMenuOpen])
+
+  // How many HotMail accounts sit on each domain — asked once, when the tab is first opened.
+  useEffect(() => {
+    if (!newMenuOpen || menuTab !== 'hotmail' || hotmailCounts) return
+    const p = ALL_PROVIDERS.find(x => x.id === 'hotmail')
+    p?.domainCounts?.().then(setHotmailCounts).catch(() => setHotmailCounts({}))
+  }, [newMenuOpen, menuTab, hotmailCounts])
 
   // The stream runs ~9 minutes, then the browser reconnects within about a second. A short drop
   // like that should not flash "reconnecting…" at the user, so only give up after a few seconds.
@@ -648,16 +665,16 @@ export default function App() {
             >
               <p className="px-3 pt-3 pb-2 text-xs font-semibold text-foreground">New random inbox on…</p>
               <div className="mx-2 mb-1 flex gap-0.5 rounded-lg bg-muted p-0.5">
-                {([['own', `Own (${OWN_DOMAINS.length})`], ['third', `3rd party (${THIRD_DOMAINS.length})`]] as const).map(([key, label]) => (
+                {MENU_TABS.map(([key, name, list]) => (
                   <button key={key}
                     onClick={e => { e.stopPropagation(); setMenuTab(key) }}
                     className={cn('flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors',
                       menuTab === key ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}
-                  >{label}</button>
+                  >{`${name} (${list.length})`}</button>
                 ))}
               </div>
               <div className="max-h-[52vh] overflow-y-auto">
-                {(menuTab === 'own' ? OWN_DOMAINS : THIRD_DOMAINS).map(d => (
+                {(MENU_TABS.find(t => t[0] === menuTab)?.[2] ?? []).map(d => (
                   <button key={d}
                     className="flex w-full items-center justify-between gap-2.5 px-3 py-2.5 hover:bg-muted transition-colors"
                     onClick={e => { e.stopPropagation(); setNewMenuOpen(false); newInbox(d) }}
@@ -667,8 +684,13 @@ export default function App() {
                       <span className="truncate font-mono text-sm font-medium">@{d}</span>
                     </div>
                     <span className={cn('shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px]',
-                      menuTab === 'own' ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground')}>
-                      {menuTab === 'own' ? 'own' : '3rd party'}
+                      menuTab === 'own'   ? 'bg-primary/15 text-primary'
+                      : menuTab === 'hotmail' ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      : 'bg-muted text-muted-foreground')}>
+                      {menuTab === 'own' ? 'own'
+                        : menuTab === 'hotmail'
+                          ? `${hotmailCounts?.[d] ?? '…'} accounts`
+                          : '3rd party'}
                     </span>
                   </button>
                 ))}

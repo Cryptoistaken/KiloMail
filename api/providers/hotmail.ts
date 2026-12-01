@@ -127,6 +127,17 @@ export default async function handler(req: Request): Promise<Response> {
     return json({ email: pool[Math.floor(Math.random() * pool.length)], total: pool.length })
   }
 
+  // ── how many accounts sit on each domain (the picker shows these) ──────
+  if (action === "counts") {
+    const all = (await redis.smembers<string[]>("hm:emails")) ?? []
+    const counts: Record<string, number> = {}
+    for (const e of all) {
+      const d = e.split("@")[1] ?? ""
+      if (d) counts[d] = (counts[d] ?? 0) + 1
+    }
+    return json(counts)
+  }
+
   if (!email) return json({ error: "Missing email" }, 400)
 
   if (action === "inbox") {
