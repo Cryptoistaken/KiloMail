@@ -638,6 +638,7 @@ export default function App() {
               <InboxView email={email} messages={messages} loading={loading} connected={connected}
                 selected={selectedId} onSelect={selectMessage}
                 onRefresh={refreshInbox} refreshing={refreshing} bodyCodes={bodyCodes} bodyLinks={bodyLinks}
+                autoRefresh={currentProvider?.autoRefresh !== false}
                 sound={sound} onToggleSound={() => setSound(s => {
                   const next = !s
                   setSoundOn(next)
@@ -689,7 +690,7 @@ export default function App() {
                       : 'bg-muted text-muted-foreground')}>
                       {menuTab === 'own' ? 'own'
                         : menuTab === 'hotmail'
-                          ? `${hotmailCounts?.[d] ?? '…'} accounts`
+                          ? `${hotmailCounts?.[d] ?? '…'} ${hotmailCounts?.[d] === 1 ? 'account' : 'accounts'}`
                           : '3rd party'}
                     </span>
                   </button>

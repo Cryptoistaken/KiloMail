@@ -15,6 +15,9 @@ import { Redis } from "@upstash/redis"
  */
 
 const TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+// `Mail.Read` is rejected (AADSTS70000) by most of these tokens; `Mail.ReadWrite` is granted by all
+// of them and also allows delete. No scope at all returns a token that cannot touch mail.
+const SCOPE     = "https://outlook.office.com/Mail.ReadWrite offline_access"
 const API       = "https://outlook.office.com/api/v2.0/me"
 
 const CORS = {
@@ -78,20 +81,30 @@ async function accessToken(email: string): Promise<string | null> {
   const cred = await credentials(email)
   if (!cred) return null
 
-  // No `scope` on purpose: asking for any scope the token was not granted returns AADSTS70000.
-  const r = await fetch(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
+  // Ask for the scope we need; a few tokens were granted a narrower set and answer AADSTS70000,
+  // so fall back to "whatever this token already has".
+  const exchange = async (scope?: string) => {
+    const body: Record<string, string> = {
       client_id: cred.client,
       grant_type: "refresh_token",
       refresh_token: cred.refresh,
-    }),
-  })
-  const j: any = await r.json().catch(() => ({}))
-  if (!r.ok || !j.access_token) {
+    }
+    if (scope) body.scope = scope
+    const r = await fetch(TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(body),
+    })
+    return { ok: r.ok, status: r.status, json: (await r.json().catch(() => ({}))) as any }
+  }
+
+  let res = await exchange(SCOPE)
+  if (!res.ok || !res.json.access_token) res = await exchange()
+
+  const j = res.json
+  if (!res.ok || !j.access_token) {
     cache.delete(email)
-    console.error("hotmail token", email, r.status, j.error)
+    console.error("hotmail token", email, res.status, j.error)
     return null
   }
   // Rotated token — the old one is dead from here on.

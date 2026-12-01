@@ -26,12 +26,14 @@ interface InboxViewProps {
   /** New-mail sound: on by default, toggled from the list header. */
   sound: boolean
   onToggleSound: () => void
+  /** true = the inbox pulls mail on its own, so the header's refresh icon spins the whole time. */
+  autoRefresh: boolean
 }
 
 export function InboxView({
   email, messages, loading, connected,
   selected, onSelect, onRefresh, refreshing, bodyCodes, bodyLinks,
-  sound, onToggleSound,
+  sound, onToggleSound, autoRefresh,
 }: InboxViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [copiedLinkId, setCopiedLinkId] = useState<string | null>(null)
@@ -102,7 +104,12 @@ export function InboxView({
               : <VolumeX className="h-3.5 w-3.5 text-muted-foreground" />}
           </Button>
           <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onRefresh} disabled={loading || refreshing} aria-label="Refresh inbox">
-            <RefreshCw className={cn('h-3.5 w-3.5', (loading || refreshing) && 'animate-spin')} />
+            {/* Live inboxes keep the icon turning: mail arrives without a click, and a still icon
+                read as "nothing is happening". Manual ones spin only while the fetch runs. */}
+            <RefreshCw className={cn('h-3.5 w-3.5',
+              (loading || refreshing) ? 'animate-spin'
+              : autoRefresh && connected ? 'animate-spin [animation-duration:3s] text-muted-foreground'
+              : '')} />
           </Button>
         </div>
       </div>

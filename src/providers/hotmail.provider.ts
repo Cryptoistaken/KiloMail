@@ -17,9 +17,10 @@ const call = (action: string, email?: string, extra = "", method = "GET") =>
 export default {
   id:      "hotmail",
   name:    "HotMail",
-  domains: ["hotmail.com"],
+  domains: ["hotmail.com", "outlook.co.id", "outlook.fr"],
   enabled: true,
   customUsername: false,
+  autoRefresh: false,
 
   async createEmail(domain) {
     const res  = await call("account", undefined, `&domain=${encodeURIComponent(domain)}`)
